@@ -2691,6 +2691,13 @@ EOF
   printf '%s %s' "$tab_id" "$pane_id"
 }
 
+# FM_BACKEND_HERDR_PROJECTION_CONVERGE_POLLS (default 25) and
+# FM_BACKEND_HERDR_PROJECTION_CONVERGE_INTERVAL (default 0.2 seconds) bound how
+# long fm_backend_herdr_projection_create_task waits for herdr to apply the
+# seeded-tab close before declaring the workspace shape unconverged (about 5 s).
+FM_BACKEND_HERDR_PROJECTION_CONVERGE_POLLS=${FM_BACKEND_HERDR_PROJECTION_CONVERGE_POLLS:-25}
+FM_BACKEND_HERDR_PROJECTION_CONVERGE_INTERVAL=${FM_BACKEND_HERDR_PROJECTION_CONVERGE_INTERVAL:-0.2}
+
 # fm_backend_herdr_projection_create_task: create one disposable presentation
 # workspace and its normal fm-<id> task tab without looking up, adopting, or
 # reusing any existing workspace.
@@ -2707,7 +2714,7 @@ EOF
 # A missing, failed, or malformed create response stays ambiguous and grants no
 # cleanup authority.
 fm_backend_herdr_projection_create_task() {  # <cwd> <workspace-label> <task-label>
-  local cwd=$1 workspace_label=$2 task_label=$3 session out tabs panes tab_count pane_count focus_before active_tab
+  local cwd=$1 workspace_label=$2 task_label=$3 session out tabs panes tab_count pane_count focus_before active_tab attempt
   FM_BACKEND_HERDR_PROJECTION_SESSION=""
   FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID=""
   FM_BACKEND_HERDR_PROJECTION_SEEDED_TAB_ID=""
@@ -2791,32 +2798,42 @@ fm_backend_herdr_projection_create_task() {  # <cwd> <workspace-label> <task-lab
     }
   fi
 
-  tabs=$(fm_backend_herdr_cli "$session" tab list --workspace "$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID" 2>/dev/null) || {
-    echo "error: could not verify the disposable herdr presentation workspace shape" >&2
-    return 1
-  }
-  panes=$(fm_backend_herdr_cli "$session" pane list --workspace "$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID" 2>/dev/null) || {
-    echo "error: could not verify the disposable herdr presentation pane shape" >&2
-    return 1
-  }
-  if ! printf '%s' "$tabs" | jq -e '(.result.tabs | type) == "array"' >/dev/null 2>&1 \
-     || ! printf '%s' "$panes" | jq -e '(.result.panes | type) == "array"' >/dev/null 2>&1; then
-    echo "error: could not parse the disposable herdr presentation workspace shape" >&2
-    return 1
-  fi
-  tab_count=$(printf '%s' "$tabs" | jq -r '.result.tabs | length' 2>/dev/null)
-  pane_count=$(printf '%s' "$panes" | jq -r '.result.panes | length' 2>/dev/null)
-  if [ "$tab_count" != 1 ] || [ "$pane_count" != 1 ] \
-     || ! printf '%s' "$tabs" | jq -e --arg task "$FM_BACKEND_HERDR_PROJECTION_TAB_ID" \
-       --arg seeded "$FM_BACKEND_HERDR_PROJECTION_SEEDED_TAB_ID" \
-       '.result.tabs[0].tab_id == $task and ([.result.tabs[] | select(.tab_id == $seeded)] | length) == 0' >/dev/null 2>&1 \
-     || ! printf '%s' "$panes" | jq -e --arg pane "$FM_BACKEND_HERDR_PROJECTION_PANE_ID" \
-       --arg tab "$FM_BACKEND_HERDR_PROJECTION_TAB_ID" \
-       '.result.panes[0].pane_id == $pane and .result.panes[0].tab_id == $tab' >/dev/null 2>&1; then
-    echo "error: disposable herdr presentation workspace did not converge to exactly one task pane" >&2
-    return 1
-  fi
-  return 0
+  # Herdr applies the seeded-tab close asynchronously, so the first listing can
+  # still show it. Re-list on a short bounded poll and fail only when the exact
+  # one-tab/one-pane shape never appears; the shape conditions are unchanged.
+  attempt=0
+  while :; do
+    attempt=$((attempt + 1))
+    tabs=$(fm_backend_herdr_cli "$session" tab list --workspace "$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID" 2>/dev/null) || {
+      echo "error: could not verify the disposable herdr presentation workspace shape" >&2
+      return 1
+    }
+    panes=$(fm_backend_herdr_cli "$session" pane list --workspace "$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID" 2>/dev/null) || {
+      echo "error: could not verify the disposable herdr presentation pane shape" >&2
+      return 1
+    }
+    if ! printf '%s' "$tabs" | jq -e '(.result.tabs | type) == "array"' >/dev/null 2>&1 \
+       || ! printf '%s' "$panes" | jq -e '(.result.panes | type) == "array"' >/dev/null 2>&1; then
+      echo "error: could not parse the disposable herdr presentation workspace shape" >&2
+      return 1
+    fi
+    tab_count=$(printf '%s' "$tabs" | jq -r '.result.tabs | length' 2>/dev/null)
+    pane_count=$(printf '%s' "$panes" | jq -r '.result.panes | length' 2>/dev/null)
+    if [ "$tab_count" = 1 ] && [ "$pane_count" = 1 ] \
+       && printf '%s' "$tabs" | jq -e --arg task "$FM_BACKEND_HERDR_PROJECTION_TAB_ID" \
+         --arg seeded "$FM_BACKEND_HERDR_PROJECTION_SEEDED_TAB_ID" \
+         '.result.tabs[0].tab_id == $task and ([.result.tabs[] | select(.tab_id == $seeded)] | length) == 0' >/dev/null 2>&1 \
+       && printf '%s' "$panes" | jq -e --arg pane "$FM_BACKEND_HERDR_PROJECTION_PANE_ID" \
+         --arg tab "$FM_BACKEND_HERDR_PROJECTION_TAB_ID" \
+         '.result.panes[0].pane_id == $pane and .result.panes[0].tab_id == $tab' >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$attempt" -ge "$FM_BACKEND_HERDR_PROJECTION_CONVERGE_POLLS" ]; then
+      echo "error: disposable herdr presentation workspace did not converge to exactly one task pane" >&2
+      return 1
+    fi
+    sleep "$FM_BACKEND_HERDR_PROJECTION_CONVERGE_INTERVAL"
+  done
 }
 
 # fm_backend_herdr_projection_cleanup_exact: same-process abort cleanup for a
